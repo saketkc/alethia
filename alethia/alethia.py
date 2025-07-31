@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
-from .utils import convert_memory_to_gb, print_resource_usage
+from .utils import convert_memory_to_gb  ### removed print_resource_usage import from here
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -186,7 +186,7 @@ OPENAI_AVAILABLE = DEPENDENCIES["OPENAI_AVAILABLE"]
 GEMINI_AVAILABLE = DEPENDENCIES["GEMINI_AVAILABLE"]
 
 try:
-    from .utils import print_resource_usage
+    from .utils import print_resource_usage   ### imported at top too, remove top
 except ImportError:
 
     def print_resource_usage():
@@ -218,17 +218,86 @@ def fast_normalize_embeddings(embeddings):
     return embeddings / norms.reshape(-1, 1)
 
 
-def get_openai_embedding(client, text: str, model: str = "text-embedding-ada-002"):
-    """Get embedding from OpenAI API"""
-    response = client.embeddings.create(input=text, model=model)
-    return response.data[0].embedding
+def get_openai_embeddings(client, texts: List[str], model: str = "text-embedding-3-small", batch_size: int = 2048):  ### a general function to get embeddings from openai models, using batch processing
+    """Get embeddings with automatic batching for large inputs"""
+    if len(texts) <= batch_size:
+        # Single batch
+        try:
+            response = client.embeddings.create(input=texts, model=model) ### updated the model to the latest and best
+            return [data.embedding for data in response.data]
+        except Exception as e:
+            logger.error(f"OpenAI batch API error: {e}")
+            return [None] * len(texts)
+    
+    # Multiple batches needed
+    all_embeddings = []
+    total_batches = (len(texts) + batch_size - 1) // batch_size
+    
+    if _VERBOSE_MODE:
+        logger.info(f"Processing {len(texts)} texts in {total_batches} batches of {batch_size}")
 
+    iterator = (
+        tqdm(range(total_batches), desc="OpenAI batches")  
+        if (_VERBOSE_MODE or total_batches > 3)
+        else range(total_batches)
+    )
 
-def get_gemini_embedding(text: str, model_name: str = "models/embedding-001"):
-    """Get embedding from Gemini API"""
-    result = genai.embed_content(model=model_name, content=text)
-    return result["embedding"]
+    for batch_idx in iterator:  # batch_idx is actual batch number (0, 1, 2...)
+        start_idx = batch_idx * batch_size
+        end_idx = min(start_idx + batch_size, len(texts))
+        batch_texts = texts[start_idx:end_idx]
+        
+        try:
+            response = client.embeddings.create(input=batch_texts, model=model)
+            batch_embeddings = [data.embedding for data in response.data]
+            all_embeddings.extend(batch_embeddings)
+        except Exception as e: ### do we want to add retry function?
+            logger.error(f"OpenAI batch API error for batch {batch_idx + 1}: {e}")
+            all_embeddings.extend([None] * len(batch_texts))
+    
+    return all_embeddings
 
+def get_gemini_embedding(texts: List[str], model_name: str = "models/gemini-embedding-001", batch_size: int = 100):  ### general function to get embedding from gemini using batch processing
+    """Get embeddings with automatic batching for large inputs"""
+    if not GEMINI_AVAILABLE:
+        raise ImportError("Gemini not available. Install with: pip install google-generativeai")
+    
+    if len(texts) <= batch_size:
+        # Single batch
+        try:
+            result = genai.embed_content(model=model_name, content=texts) ### updated to latest model
+            return [emb["embedding"] for emb in result["embeddings"]]
+        except Exception as e:
+            logger.error(f"Gemini batch API error: {e}")
+            return [None] * len(texts)
+    
+    # Multiple batches needed
+    all_embeddings = []
+    total_batches = (len(texts) + batch_size - 1) // batch_size
+    
+    if _VERBOSE_MODE:
+        logger.info(f"Processing {len(texts)} texts in {total_batches} batches of {batch_size}")
+
+    iterator = (
+        tqdm(range(total_batches), desc="Gemini batches")  
+        if (_VERBOSE_MODE or total_batches > 3)
+        else range(total_batches)
+    )
+
+    for batch_idx in iterator:
+        start_idx = batch_idx * batch_size
+        end_idx = min(start_idx + batch_size, len(texts))
+        batch_texts = texts[start_idx:end_idx]
+        
+        try:
+            result = genai.embed_content(model=model_name, content=batch_texts)
+            batch_embeddings = [emb["embedding"] for emb in result["embeddings"]]
+            all_embeddings.extend(batch_embeddings)
+        except Exception as e:
+            logger.error(f"Gemini batch API error for batch {batch_idx + 1}: {e}")
+            all_embeddings.extend([None] * len(batch_texts))
+    
+    return all_embeddings
 
 def load_fastembed_model(model_name: str):
     """Load FastEmbed model with proper error handling"""
@@ -243,7 +312,7 @@ def load_fastembed_model(model_name: str):
         model_mapping = {
             "all-MiniLM-L6-v2": "sentence-transformers/all-MiniLM-L6-v2",
             "all-mpnet-base-v2": "sentence-transformers/all-mpnet-base-v2",
-        }
+        } ### swap these out for better models like e5 base v2 or something, or rather add
 
         fastembed_model_name = model_mapping.get(model_name, model_name)
 
@@ -360,84 +429,87 @@ def get_best_available_backend(prefer_cpu: bool = False):
 def run_openai_matching(
     dirty_entries: List[str],
     reference_entries: List[str],
-    model_name: str = "text-embedding-ada-002",
+    model_name: str = "text-embedding-3-small", ### latest and most resourceful model
     threshold: float = 0.7,
-) -> pd.DataFrame:
+) -> pd.DataFrame: ### incorporated proper batch processing for maximum optimization
     """Run OpenAI-based matching"""
-    if not OPENAI_AVAILABLE:
-        raise ImportError("OpenAI not available. Install with: pip install openai")
-
+    
     client = setup_openai_client()
-
-    if _VERBOSE_MODE:
-        logger.info("Computing OpenAI reference embeddings...")
-    reference_embeddings = {}
-
-    iterator = (
-        tqdm(reference_entries, desc="Reference embeddings")
-        if (_VERBOSE_MODE or len(reference_entries) > 20)
-        else reference_entries
-    )
-    for ref_entity in iterator:
-        embedding = get_openai_embedding(client, ref_entity, model_name)
-        reference_embeddings[ref_entity] = np.array(embedding)
-
+    
+    # Get all embeddings in batches
+    reference_embeddings_list = get_openai_embeddings(client, reference_entries, model_name)
+    query_embeddings_list = get_openai_embeddings(client, dirty_entries, model_name)
+    
+    # Filter out None embeddings and convert to numpy matrices
+    valid_ref_embeddings = []
+    valid_ref_entries = []
+    for ref, emb in zip(reference_entries, reference_embeddings_list):
+        if emb is not None:
+            valid_ref_embeddings.append(emb)
+            valid_ref_entries.append(ref)
+    
+    if not valid_ref_embeddings:
+        # No valid reference embeddings
+        return _create_no_match_results(dirty_entries)
+    
+    ref_matrix = np.array(valid_ref_embeddings) ### each entry is embedding for a valid reference entry (also converted to numpy array in one operation)
+    
     results = []
-    if _VERBOSE_MODE:
-        logger.info("Processing queries with OpenAI...")
-
-    iterator = (
-        tqdm(dirty_entries, desc="Processing queries")
-        if (_VERBOSE_MODE or len(dirty_entries) > 20)
-        else dirty_entries
-    )
-    for incorrect in iterator:
-        if str(incorrect) == "nan":
-            results.append(
-                {
-                    "given_entity": incorrect,
-                    "alethia_prediction": np.nan,
-                    "alethia_score": np.nan,
-                }
-            )
+    for dirty_entry, query_emb in zip(dirty_entries, query_embeddings_list): ### query embeddings are already calculated hence just iterating over them
+        if str(dirty_entry) == "nan":
+            results.append({
+                "given_entity": dirty_entry,
+                "alethia_prediction": np.nan,
+                "alethia_score": np.nan,
+            })
             continue
-
-        query_embedding = np.array(get_openai_embedding(client, incorrect, model_name))
-
-        similarities = {}
-        for ref_entity, ref_embedding in reference_embeddings.items():
-            similarity = cosine_similarity(query_embedding, ref_embedding)
-            similarities[ref_entity] = similarity
-
-        best_match = max(similarities, key=similarities.get)
-        best_score = similarities[best_match]
-
-        if best_score >= threshold:
-            results.append(
-                {
-                    "given_entity": incorrect,
-                    "alethia_prediction": best_match,
-                    "alethia_score": best_score,
-                }
-            )
+            
+        if query_emb is None:
+            results.append({
+                "given_entity": dirty_entry,
+                "alethia_prediction": dirty_entry,
+                "alethia_score": 1.0, 
+            })
+            continue
+        
+        query_vector = np.array(query_emb)
+        
+        # VECTORIZED SIMILARITY COMPUTATION
+        if NUMBA_AVAILABLE:
+            query_normalized = query_vector / np.linalg.norm(query_vector)
+            ref_normalized = ref_matrix / np.linalg.norm(ref_matrix, axis=1, keepdims=True)
+            similarities = np.dot(ref_normalized, query_normalized)
         else:
-            results.append(
-                {
-                    "given_entity": incorrect,
-                    "alethia_prediction": pd.NA,
-                    "alethia_score": pd.NA,
-                }
-            )
-
+            similarities = np.array([
+                cosine_similarity(query_vector, ref_emb) for ref_emb in ref_matrix
+            ])
+        
+        best_idx = np.argmax(similarities)
+        best_score = similarities[best_idx]
+        best_match = valid_ref_entries[best_idx]
+        
+        if best_score >= threshold:
+            results.append({
+                "given_entity": dirty_entry,
+                "alethia_prediction": best_match,
+                "alethia_score": float(best_score),
+            })
+        else:
+            results.append({
+                "given_entity": dirty_entry,
+                "alethia_prediction": pd.NA,
+                "alethia_score": pd.NA,
+            })
+    
     return pd.DataFrame(results)
 
 
 def run_gemini_matching(
     dirty_entries: List[str],
     reference_entries: List[str],
-    model_name: str = "models/embedding-001",
+    model_name: str = "models/gemini-embedding-001",
     threshold: float = 0.7,
-) -> pd.DataFrame:
+) -> pd.DataFrame: ### optimized the gemini matching code for batch processing as well as faster operations
     """Run Gemini-based matching"""
     if not GEMINI_AVAILABLE:
         raise ImportError(
@@ -446,68 +518,81 @@ def run_gemini_matching(
 
     setup_gemini_client()
 
+    # BATCH PROCESSING FOR REFERENCE EMBEDDINGS
     if _VERBOSE_MODE:
-        logger.info("Computing Gemini reference embeddings...")
-    reference_embeddings = {}
+        logger.info("Computing Gemini reference embeddings (batch)...")
+    
+    reference_embeddings_list = get_gemini_embedding(reference_entries, model_name)
+    
+    # Filter out None embeddings and convert to numpy matrices
+    valid_ref_embeddings = []
+    valid_ref_entries = []
+    for ref, emb in zip(reference_entries, reference_embeddings_list):
+        if emb is not None:
+            valid_ref_embeddings.append(emb)
+            valid_ref_entries.append(ref)
+    
+    if not valid_ref_embeddings:
+        # No valid reference embeddings
+        return _create_no_match_results(dirty_entries)
+    
+    ref_matrix = np.array(valid_ref_embeddings)
+    
+    # BATCH PROCESSING FOR QUERY EMBEDDINGS
+    if _VERBOSE_MODE:
+        logger.info("Processing queries with Gemini (batch)...")
 
-    iterator = (
-        tqdm(reference_entries, desc="Reference embeddings")
-        if (_VERBOSE_MODE or len(reference_entries) > 20)
-        else reference_entries
-    )
-    for ref_entity in iterator:
-        embedding = get_gemini_embedding(ref_entity, model_name)
-        reference_embeddings[ref_entity] = np.array(embedding)
-
+    query_embeddings_list = get_gemini_embedding(dirty_entries, model_name)
+    
     results = []
-    if _VERBOSE_MODE:
-        logger.info("Processing queries with Gemini...")
-
-    iterator = (
-        tqdm(dirty_entries, desc="Processing queries")
-        if (_VERBOSE_MODE or len(dirty_entries) > 20)
-        else dirty_entries
-    )
-    for incorrect in iterator:
-        if str(incorrect) == "nan":
-            results.append(
-                {
-                    "given_entity": incorrect,
-                    "alethia_prediction": np.nan,
-                    "alethia_score": np.nan,
-                }
-            )
+    for dirty_entry, query_emb in zip(dirty_entries, query_embeddings_list):
+        if str(dirty_entry) == "nan":
+            results.append({
+                "given_entity": dirty_entry,
+                "alethia_prediction": np.nan,
+                "alethia_score": np.nan,
+            })
             continue
-
-        query_embedding = np.array(get_gemini_embedding(incorrect, model_name))
-
-        similarities = {}
-        for ref_entity, ref_embedding in reference_embeddings.items():
-            similarity = cosine_similarity(query_embedding, ref_embedding)
-            similarities[ref_entity] = similarity
-
-        best_match = max(similarities, key=similarities.get)
-        best_score = similarities[best_match]
-
-        if best_score >= threshold:
-            results.append(
-                {
-                    "given_entity": incorrect,
-                    "alethia_prediction": best_match,
-                    "alethia_score": best_score,
-                }
-            )
+            
+        if query_emb is None:
+            # API failed for this entry
+            results.append({
+                "given_entity": dirty_entry,
+                "alethia_prediction": dirty_entry,
+                "alethia_score": 1.0,
+            })
+            continue
+        
+        query_vector = np.array(query_emb)
+        
+        # VECTORIZED SIMILARITY COMPUTATION
+        if NUMBA_AVAILABLE:
+            query_normalized = query_vector / np.linalg.norm(query_vector)
+            ref_normalized = ref_matrix / np.linalg.norm(ref_matrix, axis=1, keepdims=True)
+            similarities = np.dot(ref_normalized, query_normalized)
         else:
-            results.append(
-                {
-                    "given_entity": incorrect,
-                    "alethia_prediction": incorrect,
-                    "alethia_score": 1.0,
-                }
-            )
+            similarities = np.array([
+                cosine_similarity(query_vector, ref_emb) for ref_emb in ref_matrix
+            ])
+        
+        best_idx = np.argmax(similarities)
+        best_score = similarities[best_idx]
+        best_match = valid_ref_entries[best_idx]
+        
+        if best_score >= threshold:
+            results.append({
+                "given_entity": dirty_entry,
+                "alethia_prediction": best_match,
+                "alethia_score": float(best_score),
+            })
+        else:
+            results.append({
+                "given_entity": dirty_entry,
+                "alethia_prediction": pd.NA,
+                "alethia_score": pd.NA,
+            })
 
     return pd.DataFrame(results)
-
 
 def optimized_batch_matching(
     dirty_entries, reference_entries, model_obj, backend, threshold=0.7
@@ -521,12 +606,12 @@ def optimized_batch_matching(
     all_texts = dirty_entries + reference_entries
 
     if backend == "fastembed":
-        all_embeddings = np.array(list(model_obj.embed(all_texts)))
+        all_embeddings = np.array(list(model_obj.embed(all_texts)))  ### lowkey smart, but if we are caching kb entries, we should stick with seperate batch embedding
     else:
         show_progress = _VERBOSE_MODE or len(all_texts) > 50
         all_embeddings = model_obj.encode(
             all_texts, batch_size=64, show_progress_bar=show_progress
-        )
+        ) ### what is this model_obj? and encode is just sentence transformer thing right?
 
     n_incorrect = len(dirty_entries)
     incorrect_embeddings = all_embeddings[:n_incorrect]
@@ -553,7 +638,7 @@ def optimized_batch_matching(
     results = []
     for i, (entry, ref_idx, sim) in enumerate(
         zip(dirty_entries, best_indices, best_scores)
-    ):
+    ): 
         if sim >= threshold:
             results.append(
                 {
@@ -571,12 +656,12 @@ def optimized_batch_matching(
                 }
             )
 
-    return results
+    return results ### where are these being returned and how are they being used
 
 
-def standard_matching(
+def standard_matching( 
     dirty_entries, reference_entries, model_obj, backend, threshold=0.7
-):
+):  ### get this gone :sob:
     """
     Standard one-by-one matching
     """
@@ -661,7 +746,7 @@ def run_rapidfuzz_matching(
         if (_VERBOSE_MODE or len(dirty_entries) > 20)
         else dirty_entries
     )
-    for incorrect in iterator:
+    for incorrect in iterator:   ### try to vectorize this maybe
         match_result = process.extractOne(
             incorrect, reference_entries, scorer=fuzz.token_sort_ratio
         )
@@ -700,7 +785,7 @@ def _find_exact_matches(
     reference_entries: List[str],
     case_sensitive: bool = False,
     verbose: bool = False,
-) -> tuple:
+) -> tuple:  ### not really needed ngl, all it helps is maybe words with multiple caps and lower like mUmBAi to Mumbai but tbh pointless
     """
     Find exact matches between dirty entries and reference entries
 
@@ -775,7 +860,7 @@ def _merge_exact_and_model_results(
     remaining_indices: List[int],
     original_entries: List[str],
     verbose: bool = False,
-) -> pd.DataFrame:
+) -> pd.DataFrame:  ### i think this function is not used anymore (replaced by _reconstruct_results_with_exact_matches)
     """
     Merge exact match results with model-based results
 
@@ -829,12 +914,12 @@ def alethia(
     reference_entries: List[str],
     model: str = "rapidfuzz",
     backend: str = "auto",
-    force_cpu: bool = True,
-    use_batch_optimization: bool = True,
+    force_cpu: bool = True,  ### make this false
+    use_batch_optimization: bool = True,  ### not needed, we anyways gonna use batch always but still
     threshold: float = 0.7,
     verbose: bool = False,
-    use_exact_matching: bool = True,
-    exact_match_case_sensitive: bool = False,
+    use_exact_matching: bool = True,  ### change this for rapid fuzz filtering, exact is pointless
+    exact_match_case_sensitive: bool = False,  ### same with this, rapid fuzz case sensitive
     return_model_attrs: bool = True,
     drop_duplicates: bool = True,
     remove_identical_hits: bool = False,
@@ -874,7 +959,7 @@ def alethia(
         start_time = time.time()
         if verbose or _VERBOSE_MODE:
             print("Initial resource usage:")
-            print_resource_usage()
+            print_resource_usage()  ### hmmm, make sure its foolproof and doesnt cause errors (seems to be foolproof)
 
         # Handle NaN entries first
         processed_entries, nan_mask, original_indices = _preprocess_entries_with_nans(
@@ -895,6 +980,8 @@ def alethia(
                 logger.warning("All reference entries are NaN, cannot perform matching")
             return _create_no_match_results(dirty_entries)
 
+
+        ### from here, change stuff, replace it for rapidfuzz
         # EXACT MATCHING PHASE
         exact_matches = {}
         remaining_for_model = processed_entries
@@ -924,7 +1011,7 @@ def alethia(
                     "All valid entries were exact matches, no model processing needed"
                 )
 
-            final_results = _reconstruct_results_with_exact_matches(
+            final_results = _reconstruct_results_with_exact_matches( ### notice this function
                 exact_matches, dirty_entries, nan_mask, verbose or _VERBOSE_MODE
             )
 
@@ -965,7 +1052,7 @@ def alethia(
                 remaining_for_model, clean_reference_entries, model_name, threshold
             )
         else:
-            if backend == "auto":
+            if backend == "auto":  ### shouldnt this be the first? 
                 backend = get_best_available_backend(prefer_cpu=force_cpu)
                 if verbose or _VERBOSE_MODE:
                     logger.info(f"Auto-selected backend: {backend}")
@@ -975,7 +1062,7 @@ def alethia(
                     model_obj = load_fastembed_model(model)
                 elif backend == "sentence-transformers":
                     model_obj = load_sentence_transformer_model(
-                        model, force_cpu=force_cpu
+                        model, force_cpu=force_cpu  ### see thats why u set it to false, or else it becomes true and there is no point
                     )
                 else:
                     raise ValueError(f"Unsupported backend: {backend}")
@@ -1015,14 +1102,14 @@ def alethia(
                     raise
 
             try:
-                if use_batch_optimization and len(remaining_for_model) > 10:
+                if use_batch_optimization and len(remaining_for_model) > 10:  ### why the latter condition, just tbh use try block with batch processing code, no need for if else
                     results = optimized_batch_matching(
                         remaining_for_model,
                         clean_reference_entries,
                         model_obj,
                         backend,
                         threshold,
-                    )
+                    ) ### optimize the code so that it uses batch matching and if it cant, automatically uses single
                     acceleration = "Batch-Optimized"
                     if NUMBA_AVAILABLE:
                         acceleration += "+Numba"
@@ -1033,7 +1120,7 @@ def alethia(
                         model_obj,
                         backend,
                         threshold,
-                    )
+                    ) ### not needed get this gone
                     acceleration = "Standard"
 
                 model_results = pd.DataFrame(results)
@@ -1076,7 +1163,7 @@ def alethia(
             dirty_entries,
             nan_mask,
             verbose or _VERBOSE_MODE,
-        )
+        ) ### final results is a dictionary, see if its properly converted to DF otherwise use these values to replace the DF inplace and add confidence score
 
         processing_time = time.time() - start_time
         final_results.attrs.update(
@@ -1113,7 +1200,7 @@ def alethia(
             ]
         if drop_duplicates:
             final_results = final_results.drop_duplicates()
-        return final_results
+        return final_results  ### yeah see this, and make the return a place where it is modified in place, and new columns for confidence score is added
 
     finally:
         if not old_verbose:
@@ -1125,9 +1212,9 @@ def _reconstruct_results_with_exact_matches(
     original_entries: List[str],
     nan_mask: List[bool],
     verbose: bool = False,
-) -> pd.DataFrame:
+) -> pd.DataFrame: ### this isnt needed modify this, also usedd when all matches are exact so in our case all matches are rapid fuzz
     """
-    Reconstruct results when only exact matches were found
+    Reconstruct results when only exact matches were found 
 
     Args:
         exact_matches: Dictionary of exact matches by original index
@@ -1164,7 +1251,7 @@ def _reconstruct_results_with_exact_matches(
     if verbose:
         logger.info(f"Reconstructed {len(full_results)} results (exact matches only)")
 
-    return pd.DataFrame(full_results)
+    return pd.DataFrame(full_results)  
 
 
 def _reconstruct_results_with_exact_and_model_matches(
@@ -1175,7 +1262,7 @@ def _reconstruct_results_with_exact_and_model_matches(
     original_entries: List[str],
     nan_mask: List[bool],
     verbose: bool = False,
-) -> pd.DataFrame:
+) -> pd.DataFrame:  ### this would then become rapidfuzz and other model
     """
     Reconstruct full results combining exact matches, model results, and NaN entries
 
@@ -1214,7 +1301,7 @@ def _reconstruct_results_with_exact_and_model_matches(
                 result_row["given_entity"] = entry
                 full_results.append(result_row)
                 model_idx += 1
-            else:
+            else: ### yeah this needs work idts its correct
                 # Fallback
                 full_results.append(
                     {
@@ -1257,7 +1344,7 @@ def _is_nan_entry(entry) -> bool:
     return False
 
 
-def _preprocess_entries_with_nans(entries: List[str], verbose: bool = False) -> tuple:
+def _preprocess_entries_with_nans(entries: List[str], verbose: bool = False) -> tuple:  ### good function, gives nan masks
     """
     Preprocess entries to separate valid entries from NaN entries
 
@@ -1291,7 +1378,7 @@ def _preprocess_entries_with_nans(entries: List[str], verbose: bool = False) -> 
     return processed_entries, nan_mask, original_indices
 
 
-def _filter_nan_entries(entries: List[str], verbose: bool = False) -> List[str]:
+def _filter_nan_entries(entries: List[str], verbose: bool = False) -> List[str]: ### can i not have just one function? why is it seperate for reference and queries?
     """
     Filter out NaN entries from reference list
 
@@ -1322,7 +1409,7 @@ def _reconstruct_results_with_nans(
     nan_mask: List[bool],
     original_indices: List[int],
     verbose: bool = False,
-) -> pd.DataFrame:
+) -> pd.DataFrame: ### i think not in use so remove
     """
     Reconstruct full results DataFrame including NaN entries
 
@@ -1487,7 +1574,7 @@ def get_available_models(
     include_details: bool = True,
     use_mteb_data: bool = True,
     sort_by: str = "performance",
-) -> Dict[str, Union[List[str], pd.DataFrame]]:
+) -> Dict[str, Union[List[str], pd.DataFrame]]: ### uses mteb and curated, and tbh might keep mteb if it isnt much effort
     """
     Get available models for different backends with MTEB integration
 
@@ -2040,3 +2127,8 @@ def get_smallest_models(max_size_gb: float = 1.0, top_n: int = 5) -> pd.DataFram
         return small_models
 
     return pd.DataFrame()
+
+
+
+### see where is final output being returned, which utility functions are actually useful and which can be merged
+### also, incorporate KB caching
