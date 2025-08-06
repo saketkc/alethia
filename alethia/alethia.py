@@ -611,11 +611,11 @@ def optimized_batch_matching(
         show_progress = _VERBOSE_MODE or len(all_texts) > 50
         all_embeddings = model_obj.encode(
             all_texts, batch_size=64, show_progress_bar=show_progress
-        ) ### what is this model_obj? and encode is just sentence transformer thing right?
+        ) ### what is this model_obj? and encode is just sentence transformer thing right? -> okay yes, this function is used only by fastembed or sent transformer, both cases covered
 
     n_incorrect = len(dirty_entries)
     incorrect_embeddings = all_embeddings[:n_incorrect]
-    reference_embeddings = all_embeddings[n_incorrect:]
+    reference_embeddings = all_embeddings[n_incorrect:] ### you can use this to add to kb caching
 
     if NUMBA_AVAILABLE:
         incorrect_embeddings = fast_normalize_embeddings(incorrect_embeddings)
@@ -658,78 +658,7 @@ def optimized_batch_matching(
 
     return results ### where are these being returned and how are they being used
 
-
-def standard_matching( 
-    dirty_entries, reference_entries, model_obj, backend, threshold=0.7
-):  ### get this gone :sob:
-    """
-    Standard one-by-one matching
-    """
-    if _VERBOSE_MODE:
-        logger.info("Using standard processing")
-
-    reference_embeddings = {}
-    iterator = (
-        tqdm(reference_entries, desc="Reference embeddings")
-        if (_VERBOSE_MODE or len(reference_entries) > 20)
-        else reference_entries
-    )
-    for ref_entity in iterator:
-        if backend == "fastembed":
-            embedding = next(model_obj.embed([ref_entity]))
-        else:
-            embedding = model_obj.encode(ref_entity)
-        reference_embeddings[ref_entity] = embedding
-
-    results = []
-    iterator = (
-        tqdm(dirty_entries, desc="Processing queries")
-        if (_VERBOSE_MODE or len(dirty_entries) > 20)
-        else dirty_entries
-    )
-    for incorrect in iterator:
-        if str(incorrect) == "nan":
-            results.append(
-                {
-                    "given_entity": incorrect,
-                    "alethia_prediction": np.nan,
-                    "alethia_score": np.nan,
-                }
-            )
-            continue
-
-        if backend == "fastembed":
-            query_embedding = next(model_obj.embed([incorrect]))
-        else:
-            query_embedding = model_obj.encode(incorrect)
-
-        similarities = {}
-        for ref_entity, ref_embedding in reference_embeddings.items():
-            similarity = cosine_similarity(query_embedding, ref_embedding)
-            similarities[ref_entity] = similarity
-
-        best_match = max(similarities, key=similarities.get)
-        best_score = similarities[best_match]
-
-        if best_score >= threshold:
-            results.append(
-                {
-                    "given_entity": incorrect,
-                    "alethia_prediction": best_match,
-                    "alethia_score": best_score,
-                }
-            )
-        else:
-            results.append(
-                {
-                    "given_entity": incorrect,
-                    "alethia_prediction": incorrect,
-                    "alethia_score": 1.0,
-                }
-            )
-
-    return results
-
+### remove this function, and also removed a deprecated function then modify alethia function and commit
 
 def run_rapidfuzz_matching(
     dirty_entries: List[str], reference_entries: List[str]
@@ -770,14 +699,6 @@ def run_rapidfuzz_matching(
             )
 
     return pd.DataFrame(results)
-
-
-import logging
-import time
-from typing import Any, Dict, List
-
-import numpy as np
-import pandas as pd
 
 
 def _find_exact_matches(
@@ -854,68 +775,13 @@ def _find_exact_matches(
     return exact_matches, remaining_dirty_entries, remaining_indices
 
 
-def _merge_exact_and_model_results(
-    exact_matches: Dict[int, Dict[str, Any]],
-    model_results: pd.DataFrame,
-    remaining_indices: List[int],
-    original_entries: List[str],
-    verbose: bool = False,
-) -> pd.DataFrame:  ### i think this function is not used anymore (replaced by _reconstruct_results_with_exact_matches)
-    """
-    Merge exact match results with model-based results
-
-    Args:
-        exact_matches: Dictionary of exact matches by original index
-        model_results: Results from model-based matching
-        remaining_indices: Indices of entries that went through model matching
-        original_entries: Original input entries
-        verbose: Whether to log merging info
-
-    Returns:
-        pd.DataFrame: Combined results in original order
-    """
-    final_results = []
-    model_idx = 0
-
-    for i, original_entry in enumerate(original_entries):
-        if i in exact_matches:
-            # Use exact match result
-            final_results.append(exact_matches[i])
-        else:
-            # Use model result
-            if model_idx < len(model_results):
-                result_row = model_results.iloc[model_idx].to_dict()
-                result_row["given_entity"] = original_entry
-                final_results.append(result_row)
-                model_idx += 1
-            else:
-                # Fallback (shouldn't happen in normal operation)
-                final_results.append(
-                    {
-                        "given_entity": original_entry,
-                        "alethia_prediction": original_entry,
-                        "alethia_score": 1.0,
-                    }
-                )
-
-    if verbose:
-        exact_count = len(exact_matches)
-        model_count = len(model_results)
-        total_count = len(final_results)
-        logger.info(
-            f"Merged results: {exact_count} exact matches + {model_count} model matches = {total_count} total"
-        )
-
-    return pd.DataFrame(final_results)
-
 
 def alethia(
     dirty_entries: List[str],
     reference_entries: List[str],
     model: str = "rapidfuzz",
     backend: str = "auto",
-    force_cpu: bool = True,  ### make this false
-    use_batch_optimization: bool = True,  ### not needed, we anyways gonna use batch always but still
+    force_cpu: bool = False,  ### make this false ### also removed the variable use_batch_optimization
     threshold: float = 0.7,
     verbose: bool = False,
     use_exact_matching: bool = True,  ### change this for rapid fuzz filtering, exact is pointless
@@ -1042,7 +908,7 @@ def alethia(
                 remaining_for_model, clean_reference_entries
             )
         elif model == "openai" or backend == "openai":
-            model_name = kwargs.get("model_name", "text-embedding-ada-002")
+            model_name = kwargs.get("model_name", "text-embedding-ada-002") ### yeah change them here too
             model_results = run_openai_matching(
                 remaining_for_model, clean_reference_entries, model_name, threshold
             )
@@ -1052,8 +918,8 @@ def alethia(
                 remaining_for_model, clean_reference_entries, model_name, threshold
             )
         else:
-            if backend == "auto":  ### shouldnt this be the first? 
-                backend = get_best_available_backend(prefer_cpu=force_cpu)
+            if backend == "auto":  
+                backend = get_best_available_backend(prefer_cpu=force_cpu) ### this should give fastembed, sent transformer or exact (i think exact is not reachable so check)
                 if verbose or _VERBOSE_MODE:
                     logger.info(f"Auto-selected backend: {backend}")
 
@@ -1086,7 +952,7 @@ def alethia(
                     model_results = run_openai_matching(
                         remaining_for_model,
                         clean_reference_entries,
-                        "text-embedding-ada-002",
+                        "text-embedding-ada-002", ### oh change these models to latest 
                         threshold,
                     )
                 elif backend != "gemini" and GEMINI_AVAILABLE:
@@ -1101,27 +967,17 @@ def alethia(
                 else:
                     raise
 
-            try:
-                if use_batch_optimization and len(remaining_for_model) > 10:  ### why the latter condition, just tbh use try block with batch processing code, no need for if else
-                    results = optimized_batch_matching(
-                        remaining_for_model,
-                        clean_reference_entries,
-                        model_obj,
-                        backend,
-                        threshold,
-                    ) ### optimize the code so that it uses batch matching and if it cant, automatically uses single
-                    acceleration = "Batch-Optimized"
-                    if NUMBA_AVAILABLE:
-                        acceleration += "+Numba"
-                else:
-                    results = standard_matching(
-                        remaining_for_model,
-                        clean_reference_entries,
-                        model_obj,
-                        backend,
-                        threshold,
-                    ) ### not needed get this gone
-                    acceleration = "Standard"
+            try:  ### since this will be fastembed or sent transformer, single matching will be inefficient, so removing it 
+                results = optimized_batch_matching(
+                    remaining_for_model,
+                    clean_reference_entries,
+                    model_obj,
+                    backend,
+                    threshold,
+                ) ### optimize the code so that it uses batch matching and if it cant, automatically uses single (i mean model obj is fast embed or sent trans so should work)
+                acceleration = "Batch-Optimized"
+                if NUMBA_AVAILABLE:
+                    acceleration += "+Numba"
 
                 model_results = pd.DataFrame(results)
 
@@ -2131,4 +1987,4 @@ def get_smallest_models(max_size_gb: float = 1.0, top_n: int = 5) -> pd.DataFram
 
 
 ### see where is final output being returned, which utility functions are actually useful and which can be merged
-### also, incorporate KB caching
+### also, incorporate KB caching -> make it a global variable and just add to it dict, key = kb items, values = (model alias/name, embedding) tuple
