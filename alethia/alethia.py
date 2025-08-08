@@ -847,7 +847,7 @@ def alethia(
             return _create_no_match_results(dirty_entries)
 
 
-        ### from here, change stuff, replace it for rapidfuzz
+        ### from here, change stuff, replace it for rapidfuzz as exact matches causes O(n^2) which is not needed
         # EXACT MATCHING PHASE
         exact_matches = {}
         remaining_for_model = processed_entries
@@ -908,18 +908,18 @@ def alethia(
                 remaining_for_model, clean_reference_entries
             )
         elif model == "openai" or backend == "openai":
-            model_name = kwargs.get("model_name", "text-embedding-ada-002") ### yeah change them here too
+            model_name = kwargs.get("model_name", "text-embedding-3-small") ### yeah change them here too
             model_results = run_openai_matching(
                 remaining_for_model, clean_reference_entries, model_name, threshold
             )
         elif model == "gemini" or backend == "gemini":
-            model_name = kwargs.get("model_name", "models/embedding-001")
+            model_name = kwargs.get("model_name", "models/gemini-embedding-001")
             model_results = run_gemini_matching(
                 remaining_for_model, clean_reference_entries, model_name, threshold
             )
         else:
             if backend == "auto":  
-                backend = get_best_available_backend(prefer_cpu=force_cpu) ### this should give fastembed, sent transformer or exact (i think exact is not reachable so check)
+                backend = get_best_available_backend(prefer_cpu=force_cpu) ### this should give fastembed, sent transformer or exact (i think exact is not reachable so check as probably exact runs as prefilter)
                 if verbose or _VERBOSE_MODE:
                     logger.info(f"Auto-selected backend: {backend}")
 
@@ -928,7 +928,7 @@ def alethia(
                     model_obj = load_fastembed_model(model)
                 elif backend == "sentence-transformers":
                     model_obj = load_sentence_transformer_model(
-                        model, force_cpu=force_cpu  ### see thats why u set it to false, or else it becomes true and there is no point
+                        model, force_cpu=force_cpu  ### That is why set it to false, or else it becomes true and there is no point
                     )
                 else:
                     raise ValueError(f"Unsupported backend: {backend}")
@@ -952,7 +952,7 @@ def alethia(
                     model_results = run_openai_matching(
                         remaining_for_model,
                         clean_reference_entries,
-                        "text-embedding-ada-002", ### oh change these models to latest 
+                        "text-embedding-3-small", ### oh change these models to latest 
                         threshold,
                     )
                 elif backend != "gemini" and GEMINI_AVAILABLE:
@@ -961,7 +961,7 @@ def alethia(
                     model_results = run_gemini_matching(
                         remaining_for_model,
                         clean_reference_entries,
-                        "models/embedding-001",
+                        "models/gemini-embedding-001",
                         threshold,
                     )
                 else:
@@ -995,7 +995,7 @@ def alethia(
                     model_results = run_openai_matching(
                         remaining_for_model,
                         clean_reference_entries,
-                        "text-embedding-ada-002",
+                        "text-embedding-3-small",
                         threshold,
                     )
                 elif backend != "gemini" and GEMINI_AVAILABLE:
@@ -1004,7 +1004,7 @@ def alethia(
                     model_results = run_gemini_matching(
                         remaining_for_model,
                         clean_reference_entries,
-                        "models/embedding-001",
+                        "models/gemini-embedding-001",
                         threshold,
                     )
                 else:
@@ -1234,7 +1234,7 @@ def _preprocess_entries_with_nans(entries: List[str], verbose: bool = False) -> 
     return processed_entries, nan_mask, original_indices
 
 
-def _filter_nan_entries(entries: List[str], verbose: bool = False) -> List[str]: ### can i not have just one function? why is it seperate for reference and queries?
+def _filter_nan_entries(entries: List[str], verbose: bool = False) -> List[str]: ### can i not have just one function? why is it seperate for reference and queries? -> here it drops the nan ref entries which makes sense while in other fn it stores indices, so keeping seperate fn is fine
     """
     Filter out NaN entries from reference list
 
@@ -1258,58 +1258,6 @@ def _filter_nan_entries(entries: List[str], verbose: bool = False) -> List[str]:
 
     return filtered_entries
 
-
-def _reconstruct_results_with_nans(
-    processed_results: pd.DataFrame,
-    original_entries: List[str],
-    nan_mask: List[bool],
-    original_indices: List[int],
-    verbose: bool = False,
-) -> pd.DataFrame: ### i think not in use so remove
-    """
-    Reconstruct full results DataFrame including NaN entries
-
-    Args:
-        processed_results: Results from processing valid entries
-        original_entries: Original input entries
-        nan_mask: Boolean mask indicating which entries were NaN
-        original_indices: Indices of valid entries in original list
-        verbose: Whether to log reconstruction info
-
-    Returns:
-        pd.DataFrame: Complete results with NaN entries preserved
-    """
-    full_results = []
-    processed_idx = 0
-
-    for i, entry in enumerate(original_entries):
-        if nan_mask[i]:
-            full_results.append(
-                {
-                    "given_entity": entry,
-                    "alethia_prediction": np.nan,
-                    "alethia_score": np.nan,
-                }
-            )
-        else:
-            if processed_idx < len(processed_results):
-                result_row = processed_results.iloc[processed_idx].to_dict()
-                result_row["given_entity"] = entry
-                full_results.append(result_row)
-                processed_idx += 1
-            else:
-                full_results.append(
-                    {
-                        "given_entity": entry,
-                        "alethia_prediction": entry,
-                        "alethia_score": 1.0,
-                    }
-                )
-
-    if verbose:
-        logger.info(f"Reconstructed {len(full_results)} total results")
-
-    return pd.DataFrame(full_results)
 
 
 def _create_nan_only_results(entries: List[str]) -> pd.DataFrame:
