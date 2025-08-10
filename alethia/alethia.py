@@ -185,6 +185,51 @@ NUMBA_AVAILABLE = DEPENDENCIES["NUMBA_AVAILABLE"]
 OPENAI_AVAILABLE = DEPENDENCIES["OPENAI_AVAILABLE"]
 GEMINI_AVAILABLE = DEPENDENCIES["GEMINI_AVAILABLE"]
 
+### adding KB caching logic and functions
+
+_KB_CACHE = {}  # Format: {(model_alias, frozenset(entities)): embeddings_list}  ### frozenset allows immutable, order independent keys with fast lookup
+
+def get_kb_cache_key(entities: List[str], model_alias: str) -> tuple:
+    """Create a cache key from entities and model"""
+    # Filter NaN and create frozenset for order-independent caching
+    clean_entities = frozenset(str(e) for e in entities if not _is_nan_entry(e))
+    return (model_alias, clean_entities)
+
+def get_cached_embeddings(entities: List[str], model_alias: str) -> Optional[List]:
+    """Get cached embeddings if available"""
+    cache_key = get_kb_cache_key(entities, model_alias)
+    return _KB_CACHE.get(cache_key)
+
+def cache_embeddings(entities: List[str], model_alias: str, embeddings: List):
+    """Cache embeddings for future use"""
+    cache_key = get_kb_cache_key(entities, model_alias)
+    _KB_CACHE[cache_key] = embeddings
+    
+def clear_kb_cache():
+    """Clear the entire KB cache"""
+    global _KB_CACHE
+    _KB_CACHE.clear()
+
+def get_cache_stats() -> Dict[str, int]:
+    """Get cache statistics"""
+    return {
+        "cached_keys": len(_KB_CACHE),
+        "total_cached_embeddings": sum(len(v) for v in _KB_CACHE.values())  
+    }
+
+def get_cache_info() -> Dict[str, Any]:
+    """Get detailed cache information"""
+    cache_info = {}
+    for (model_alias, entities_set), embeddings in _KB_CACHE.items():
+        if model_alias not in cache_info:
+            cache_info[model_alias] = []
+        cache_info[model_alias].append({
+            "entity_count": len(entities_set),
+            "embedding_count": len(embeddings),
+            "sample_entities": list(entities_set)[:3]  # First 3 entities as sample
+        })
+    return cache_info
+
 try:
     from .utils import print_resource_usage   ### imported at top too, remove top
 except ImportError:
@@ -220,11 +265,21 @@ def fast_normalize_embeddings(embeddings):
 
 def get_openai_embeddings(client, texts: List[str], model: str = "text-embedding-3-small", batch_size: int = 2048):  ### a general function to get embeddings from openai models, using batch processing
     """Get embeddings with automatic batching for large inputs"""
+
+    model_alias = f"openai:{model}"
+    cached_result = get_cached_embeddings(texts, model_alias) ### checking if cached embeddings present
+    if cached_result is not None:
+        if _VERBOSE_MODE:
+            logger.info(f"Using cached embeddings for {len(texts)} texts (OpenAI {model})")
+        return cached_result
+
     if len(texts) <= batch_size:
         # Single batch
         try:
             response = client.embeddings.create(input=texts, model=model) ### updated the model to the latest and best
-            return [data.embedding for data in response.data]
+            embeddings = [data.embedding for data in response.data]
+            cache_embeddings(texts, model_alias, embeddings)  
+            return embeddings
         except Exception as e:
             logger.error(f"OpenAI batch API error: {e}")
             return [None] * len(texts)
@@ -255,6 +310,9 @@ def get_openai_embeddings(client, texts: List[str], model: str = "text-embedding
             logger.error(f"OpenAI batch API error for batch {batch_idx + 1}: {e}")
             all_embeddings.extend([None] * len(batch_texts))
     
+    if all_embeddings and not any(emb is None for emb in all_embeddings):
+        cache_embeddings(texts, model_alias, all_embeddings) ### caching for future use
+    
     return all_embeddings
 
 def get_gemini_embedding(texts: List[str], model_name: str = "models/gemini-embedding-001", batch_size: int = 100):  ### general function to get embedding from gemini using batch processing
@@ -262,11 +320,20 @@ def get_gemini_embedding(texts: List[str], model_name: str = "models/gemini-embe
     if not GEMINI_AVAILABLE:
         raise ImportError("Gemini not available. Install with: pip install google-generativeai")
     
+    model_alias = f"gemini:{model_name}"
+    cached_result = get_cached_embeddings(texts, model_alias) ### checking for cached embeddings
+    if cached_result is not None:
+        if _VERBOSE_MODE:
+            logger.info(f"Using cached embeddings for {len(texts)} texts (Gemini {model_name})")
+        return cached_result
+
     if len(texts) <= batch_size:
         # Single batch
         try:
             result = genai.embed_content(model=model_name, content=texts) ### updated to latest model
-            return [emb["embedding"] for emb in result["embeddings"]]
+            embeddings = [emb["embedding"] for emb in result["embeddings"]]
+            cache_embeddings(texts, model_alias, embeddings)  # Add this line
+            return embeddings
         except Exception as e:
             logger.error(f"Gemini batch API error: {e}")
             return [None] * len(texts)
@@ -297,6 +364,9 @@ def get_gemini_embedding(texts: List[str], model_name: str = "models/gemini-embe
             logger.error(f"Gemini batch API error for batch {batch_idx + 1}: {e}")
             all_embeddings.extend([None] * len(batch_texts))
     
+    if all_embeddings and not any(emb is None for emb in all_embeddings):
+        cache_embeddings(texts, model_alias, all_embeddings) ### caching for future use
+
     return all_embeddings
 
 def load_fastembed_model(model_name: str):
@@ -438,7 +508,7 @@ def run_openai_matching(
     
     # Get all embeddings in batches
     reference_embeddings_list = get_openai_embeddings(client, reference_entries, model_name)
-    query_embeddings_list = get_openai_embeddings(client, dirty_entries, model_name)
+    query_embeddings_list = get_openai_embeddings(client, dirty_entries, model_name)  ### it will also cache query embeddings for gemini and openai but its fine, not a big deal + api calls are expensive, might as well cache and save them
     
     # Filter out None embeddings and convert to numpy matrices
     valid_ref_embeddings = []
@@ -455,7 +525,7 @@ def run_openai_matching(
     ref_matrix = np.array(valid_ref_embeddings) ### each entry is embedding for a valid reference entry (also converted to numpy array in one operation)
     
     results = []
-    for dirty_entry, query_emb in zip(dirty_entries, query_embeddings_list): ### query embeddings are already calculated hence just iterating over them
+    for dirty_entry, query_emb in zip(dirty_entries, query_embeddings_list): ### query embeddings are already calculated hence just iterating over them 
         if str(dirty_entry) == "nan":
             results.append({
                 "given_entity": dirty_entry,
@@ -603,19 +673,40 @@ def optimized_batch_matching(
     if _VERBOSE_MODE:
         logger.info("Using optimized batch processing")
 
-    all_texts = dirty_entries + reference_entries
-
-    if backend == "fastembed":
-        all_embeddings = np.array(list(model_obj.embed(all_texts)))  ### lowkey smart, but if we are caching kb entries, we should stick with seperate batch embedding
+    # Create model alias for caching
+    model_name = getattr(model_obj, 'model_name', getattr(model_obj, '_model_name', 'unknown'))
+    model_alias = f"{backend}:{model_name}"
+    
+    
+    cached_ref_embeddings = get_cached_embeddings(reference_entries, model_alias)
+    
+    if cached_ref_embeddings is not None:
+        if _VERBOSE_MODE:
+            logger.info(f"Using cached reference embeddings for {len(reference_entries)} entries")
+        reference_embeddings = np.array(cached_ref_embeddings)
+        
+        # Compute query embeddings
+        if backend == "fastembed":
+            incorrect_embeddings = np.array(list(model_obj.embed(dirty_entries)))
+        else:
+            show_progress = _VERBOSE_MODE or len(dirty_entries) > 50
+            incorrect_embeddings = model_obj.encode(dirty_entries, batch_size=64, show_progress_bar=show_progress)
     else:
-        show_progress = _VERBOSE_MODE or len(all_texts) > 50
-        all_embeddings = model_obj.encode(
-            all_texts, batch_size=64, show_progress_bar=show_progress
-        ) ### what is this model_obj? and encode is just sentence transformer thing right? -> okay yes, this function is used only by fastembed or sent transformer, both cases covered
+        # Original logic - compute all embeddings
+        all_texts = dirty_entries + reference_entries
+        
+        if backend == "fastembed":
+            all_embeddings = np.array(list(model_obj.embed(all_texts)))
+        else:
+            show_progress = _VERBOSE_MODE or len(all_texts) > 50
+            all_embeddings = model_obj.encode(all_texts, batch_size=64, show_progress_bar=show_progress)
 
-    n_incorrect = len(dirty_entries)
-    incorrect_embeddings = all_embeddings[:n_incorrect]
-    reference_embeddings = all_embeddings[n_incorrect:] ### you can use this to add to kb caching
+        n_incorrect = len(dirty_entries)
+        incorrect_embeddings = all_embeddings[:n_incorrect]
+        reference_embeddings = all_embeddings[n_incorrect:]
+        
+        ### caching ref embeddings for future use
+        cache_embeddings(reference_entries, model_alias, reference_embeddings.tolist())
 
     if NUMBA_AVAILABLE:
         incorrect_embeddings = fast_normalize_embeddings(incorrect_embeddings)
@@ -658,7 +749,7 @@ def optimized_batch_matching(
 
     return results ### where are these being returned and how are they being used
 
-### remove this function, and also removed a deprecated function then modify alethia function and commit
+
 
 def run_rapidfuzz_matching(
     dirty_entries: List[str], reference_entries: List[str]
@@ -781,7 +872,7 @@ def alethia(
     reference_entries: List[str],
     model: str = "rapidfuzz",
     backend: str = "auto",
-    force_cpu: bool = False,  ### make this false ### also removed the variable use_batch_optimization
+    force_cpu: bool = False,  ### made this false ### also removed the variable use_batch_optimization
     threshold: float = 0.7,
     verbose: bool = False,
     use_exact_matching: bool = True,  ### change this for rapid fuzz filtering, exact is pointless
@@ -821,6 +912,9 @@ def alethia(
                 logger.info(
                     f"Exact matching enabled (case_sensitive={exact_match_case_sensitive})"
                 )
+            cache_stats = get_cache_stats()
+            if cache_stats["cached_keys"] > 0:
+                logger.info(f"KB Cache: {cache_stats['cached_keys']} cached datasets, {cache_stats['total_cached_embeddings']} total embeddings")
 
         start_time = time.time()
         if verbose or _VERBOSE_MODE:
@@ -1050,6 +1144,11 @@ def alethia(
         if return_model_attrs:
             final_results["alethia_method"] = model
             final_results["alethia_backend"] = backend
+            cache_stats = get_cache_stats()
+            final_results.attrs.update({
+                "cache_hits": cache_stats["cached_keys"],
+                "cached_embeddings": cache_stats["total_cached_embeddings"]
+            })
         if remove_identical_hits:
             final_results = final_results[
                 final_results.given_entity != final_results.alethia_prediction
@@ -1378,7 +1477,7 @@ def get_available_models(
     include_details: bool = True,
     use_mteb_data: bool = True,
     sort_by: str = "performance",
-) -> Dict[str, Union[List[str], pd.DataFrame]]: ### uses mteb and curated, and tbh might keep mteb if it isnt much effort
+) -> Dict[str, Union[List[str], pd.DataFrame]]: 
     """
     Get available models for different backends with MTEB integration
 
@@ -1663,6 +1762,13 @@ def get_available_models(
     if backend in ["all", "gemini"] and include_api:
         if GEMINI_AVAILABLE:
             gemini_data = [
+                {
+                    "model": "models/gemini-embedding-001",
+                    "dimensions": 3072,
+                    "size_in_GB": "API",
+                    "max_tokens": 2048,
+                    "provider": "gemini"
+                },
                 {
                     "model": "models/embedding-001",
                     "dimensions": 768,
