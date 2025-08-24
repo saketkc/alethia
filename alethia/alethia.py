@@ -10,6 +10,8 @@ import pandas as pd
 from tqdm import tqdm
 
 from .utils import convert_memory_to_gb  ### removed print_resource_usage import from here
+# from dotenv import load_dotenv
+# load_dotenv()
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -331,7 +333,8 @@ def get_gemini_embedding(texts: List[str], model_name: str = "models/gemini-embe
         # Single batch
         try:
             result = genai.embed_content(model=model_name, content=texts) ### updated to latest model
-            embeddings = [emb["embedding"] for emb in result["embeddings"]]
+            # embeddings = [emb["embedding"] for emb in result["embeddings"]]
+            embeddings = result['embedding']
             cache_embeddings(texts, model_alias, embeddings)  # Add this line
             return embeddings
         except Exception as e:
@@ -358,7 +361,8 @@ def get_gemini_embedding(texts: List[str], model_name: str = "models/gemini-embe
         
         try:
             result = genai.embed_content(model=model_name, content=batch_texts)
-            batch_embeddings = [emb["embedding"] for emb in result["embeddings"]]
+            # batch_embeddings = [emb["embedding"] for emb in result["embeddings"]]
+            batch_embeddings = result['embedding']
             all_embeddings.extend(batch_embeddings)
         except Exception as e:
             logger.error(f"Gemini batch API error for batch {batch_idx + 1}: {e}")
@@ -665,7 +669,7 @@ def run_gemini_matching(
     return pd.DataFrame(results)
 
 def optimized_batch_matching(
-    dirty_entries, reference_entries, model_obj, backend, threshold=0.7
+    dirty_entries, reference_entries, model_obj, backend, threshold=0.7, model_name = None
 ):
     """
     Optimized batch matching using vectorized operations
@@ -674,7 +678,25 @@ def optimized_batch_matching(
         logger.info("Using optimized batch processing")
 
     # Create model alias for caching
-    model_name = getattr(model_obj, 'model_name', getattr(model_obj, '_model_name', 'unknown'))
+    # model_name = getattr(model_obj, 'model_name', getattr(model_obj, '_model_name', 'unknown'))
+    if model_name == None:
+        if backend == "sentence-transformers":
+            # For SentenceTransformers, get the model name from the modules
+            if hasattr(model_obj, '_modules') and 'auto_model' in model_obj._modules:
+                model_name = getattr(model_obj._modules['auto_model'], 'name_or_path', 'unknown')
+            elif hasattr(model_obj, 'get_sentence_embedding_dimension'):
+                # Fallback: try to get from config
+                model_name = getattr(model_obj, '_model_name', 
+                                getattr(model_obj, 'model_name', 'unknown'))
+            else:
+                model_name = 'unknown'
+        elif backend == "fastembed":
+            # For FastEmbed
+            model_name = getattr(model_obj, 'model_name', 
+                            getattr(model_obj, '_model_name', 'unknown'))
+        else:
+            model_name = 'unknown'
+
     model_alias = f"{backend}:{model_name}"
     
     
@@ -709,8 +731,28 @@ def optimized_batch_matching(
         cache_embeddings(reference_entries, model_alias, reference_embeddings.tolist())
 
     if NUMBA_AVAILABLE:
+        # if _VERBOSE_MODE:
+        #     logger.info(f"entered NUMBA")
+
+        target_dtype = np.float32  # Use float32 for better performance
+    
+        if incorrect_embeddings.dtype != target_dtype:
+            incorrect_embeddings = incorrect_embeddings.astype(target_dtype)
+        if reference_embeddings.dtype != target_dtype:
+            reference_embeddings = reference_embeddings.astype(target_dtype)
+
+        # Ensure contiguous memory layout
+        incorrect_embeddings = np.ascontiguousarray(incorrect_embeddings)
+        reference_embeddings = np.ascontiguousarray(reference_embeddings)
+
+        #made the datatype and memory layout same for incorrect and reference embedding to ensure consistency for NUMBA
+        
         incorrect_embeddings = fast_normalize_embeddings(incorrect_embeddings)
+        # if _VERBOSE_MODE:
+        #     logger.info(f"NUMBA For incorrect successful")
         reference_embeddings = fast_normalize_embeddings(reference_embeddings)
+        # if _VERBOSE_MODE:
+        #     logger.info(f"NUMBA For reference successful")
         similarity_matrix = fast_cosine_similarity_matrix(
             incorrect_embeddings, reference_embeddings
         )
@@ -1068,6 +1110,7 @@ def alethia(
                     model_obj,
                     backend,
                     threshold,
+                    model_name=model
                 ) ### optimize the code so that it uses batch matching and if it cant, automatically uses single (i mean model obj is fast embed or sent trans so should work)
                 acceleration = "Batch-Optimized"
                 if NUMBA_AVAILABLE:
