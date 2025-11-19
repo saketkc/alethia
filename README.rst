@@ -102,8 +102,46 @@ Visualizing Entity Embeddings
         title="UMAP of Entity Embeddings"
     )
 
+Data-Driven Model Selection
+--------------------------
+
+Choose the best embedding model for your specific dataset:
+
+.. code-block:: python
+
+    from alethia import select_best_model
+
+    # Your data
+    dirty_entries = ["NY", "LA", "Chiacgo"]
+    reference_entries = ["New York", "Los Angeles", "Chicago"]
+    truth_labels = ["New York", "Los Angeles", "Chicago"]
+
+    # Evaluate and select the best model
+    best_model, model_type, comparison_df = select_best_model(
+        dirty_entries=dirty_entries,
+        reference_entries=reference_entries,
+        truth_labels=truth_labels,
+        candidate_models=[
+            "all-MiniLM-L6-v2",      # Fast
+            "all-mpnet-base-v2",     # Balanced
+        ],
+        metric="top1_accuracy"
+    )
+
+    print(f"Best model: {best_model}")
+    print(comparison_df)
+
 Features
 ========
+
+Model Selection and Evaluation
+------------------------------
+
+* Data-driven model selection based on your specific dataset
+* Comprehensive metrics: accuracy, confidence, performance
+* Compare multiple models automatically
+* CLI tool for easy evaluation
+* Support for local and API-based models
 
 Entity Matching and Standardization
 ----------------------------------

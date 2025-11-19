@@ -24,6 +24,12 @@ from .models import (
     load_mteb_dashboard_data,
     print_model_classification_guide,
 )
+from .model_selection import (
+    ModelEvaluator,
+    ModelEvaluationResult,
+    select_best_model,
+    get_recommended_models_for_evaluation,
+)
 from .stats import do_pca, do_umap, plot_embedding, plot_embedding_df
 from .utils import setup_matplotlib
 
@@ -43,6 +49,11 @@ __all__ = [
     "filter_huggingface_only",
     "get_available_models",
     "print_model_recommendations",
+    # Model selection and evaluation
+    "ModelEvaluator",
+    "ModelEvaluationResult",
+    "select_best_model",
+    "get_recommended_models_for_evaluation",
     # Convenience functions
     "get_lightweight_models",
     "get_balanced_models",
